@@ -990,7 +990,11 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let (style, total_shots, grid_cols) = load_state();
+        let (saved_style, total_shots, grid_cols) = load_state();
+        let style = Style::Aero;
+        if saved_style != style {
+            save_state(style, total_shots, grid_cols);
+        }
         let now = Instant::now();
         App {
             mode: Mode::ConsentPending,
