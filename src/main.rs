@@ -24,15 +24,11 @@ use violet::{mix, rgb, Canvas, Color, Fonts, Rect, Screen, H, W};
 const TOP_LEFT_BTN: Rect = violet::HOME_BOX; // Rect::new(28, 84, 188, 142)
 const TOP_RIGHT_BTN: Rect = Rect::new(476, 84, 692, 142);
 
-// Camera view
-const VIEW: Rect = Rect::new(16, 156, W as i32 - 16, 1272); // 688 x 1116 pure glass
-const DECK: Rect = Rect::new(0, 1272, W as i32, H as i32);
-const DIAL_TRACK: Rect = Rect::new(24, 1296, W as i32 - 24, 1364); // symmetric concentric capsule
-const SHUTTER_CX: i32 = 360;
-const SHUTTER_CY: i32 = 1488;
-const SHUTTER_R: i32 = 64;
-const CAM_LEFT_BTN: Rect = Rect::new(36, 1428, 184, 1548);
-const CAM_RIGHT_BTN: Rect = Rect::new(536, 1428, 684, 1548);
+// Camera view: pure full-screen edge-to-edge viewfinder + floating gallery thumbnail
+const VIEW: Rect = Rect::new(0, 0, W as i32, H as i32);
+const THUMB_BTN: Rect = Rect::new(32, H as i32 - 148, 136, H as i32 - 44);
+const HOME_SWIPE_Y: i32 = H as i32 - 160;
+const DOUBLE_TAP_MS: u128 = 280;
 
 // Photos gallery view (all body content starts at y >= 156)
 const GRID_TOGGLE_BTN: Rect = Rect::new(604, 162, 692, 224);
@@ -983,6 +979,11 @@ struct App {
     hero: Option<HeroAnim>,
     last_tick: Instant,
 
+    // Full-screen camera gesture state (single tap = snap, double tap = flip, bottom swipe up = home)
+    cam_touch_start: Option<(i32, i32)>,
+    cam_swiped_home: bool,
+    pending_tap: Option<(Instant, i32, i32)>,
+
     cam_stop: Arc<AtomicBool>,
     cam_rx: Option<mpsc::Receiver<CamMsg>>,
 }
@@ -1020,6 +1021,9 @@ impl App {
             toast_at: Some(now),
             hero: None,
             last_tick: now,
+            cam_touch_start: None,
+            cam_swiped_home: false,
+            pending_tap: None,
             cam_stop: Arc::new(AtomicBool::new(false)),
             cam_rx: None,
         }
@@ -1076,6 +1080,7 @@ impl App {
             || self.slide_spring.active()
             || self.shutter_at.is_some()
             || self.toast_at.is_some()
+            || self.pending_tap.is_some()
             || self.hero.is_some()
             || self.scroll_vel.abs() > 8.0
     }
@@ -1086,6 +1091,16 @@ impl App {
         self.last_tick = now;
 
         let mut dirty = false;
+        // Fire single-tap photo capture once double-tap window expires.
+        if let Some((t, _, _)) = self.pending_tap {
+            if now.duration_since(t).as_millis() >= DOUBLE_TAP_MS {
+                self.pending_tap = None;
+                if self.mode == Mode::Camera {
+                    self.snap_photo();
+                    dirty = true;
+                }
+            }
+        }
         dirty |= self.dial_spring.step(dt, 420.0, 28.0);
         dirty |= self.shutter_spring.step(dt, 520.0, 32.0);
         dirty |= self.thumb_spring.step(dt, 320.0, 18.0);
@@ -1207,7 +1222,6 @@ impl App {
 
         match self.mode {
             Mode::ConsentPending | Mode::ConsentDenied | Mode::Camera => {
-                self.draw_camera_chrome(c, fonts);
                 self.draw_camera_viewfinder(c, fonts);
                 // Smooth slide-down exit if returning from Gallery
                 if self.gallery_spring.pos > 0.02 {
@@ -1258,145 +1272,73 @@ impl App {
         }
     }
 
-    fn draw_camera_chrome(&self, c: &mut Canvas, fonts: &Fonts) {
-        let (r_lbl, dot) = match self.mode {
-            Mode::Camera => (
-                format!("Photos · {}", self.roll.len()),
-                Some(self.style.accent()),
-            ),
-            Mode::ConsentPending => ("Permission".to_string(), Some(BRASS)),
-            Mode::ConsentDenied => ("Blocked".to_string(), Some(CRIMSON)),
-            _ => (String::new(), None),
-        };
-        self.draw_top_header(c, fonts, BG_DEEP, "‹ Home", &r_lbl, dot);
-
-        c.fill(Rect::new(0, 156, VIEW.x0, DECK.y0), BG_DEEP);
-        c.fill(Rect::new(VIEW.x1, 156, W as i32, DECK.y0), BG_DEEP);
-        c.fill(DECK, BG_DEEP);
-
-        // Symmetric concentric film-stock dial (outer r=24 = inner r=16 + 8px pad)
-        draw_well(c, DIAL_TRACK, 24.0);
-        let slot0 = dial_slot_rect(0, DIAL_TRACK);
-        let slot_w = slot0.width();
-        let ind_x0 = slot0.x0 + (self.dial_spring.pos * slot_w as f32).round() as i32;
-        let ind_r = Rect::new(ind_x0, slot0.y0, ind_x0 + slot_w, slot0.y1);
-        c.round_rect(ind_r, 16.0, self.style.accent());
-
-        // Machined scale ticks cleanly separated below the dial capsule
-        for t in 0..33 {
-            let tx = DIAL_TRACK.x0 + 24 + t * 20;
-            if tx < DIAL_TRACK.x1 - 20 {
-                let tall = if t % 8 == 0 { 8 } else { 4 };
-                c.fill(Rect::new(tx, DIAL_TRACK.y1 + 10, tx + 2, DIAL_TRACK.y1 + 10 + tall), DIM);
-            }
-        }
-
-        let f_dial = fonts.bold(22.0);
-        for (idx, st) in ALL_STYLES.iter().enumerate() {
-            let r = dial_slot_rect(idx, DIAL_TRACK);
-            let dist = (self.dial_spring.pos - idx as f32).abs();
-            let fg = if dist < 0.45 { BG_DEEP } else { MUTED };
-            let by = r.y0 + (r.height() + f_dial.ascent() - f_dial.descent()) / 2;
-            f_dial.centered(c, st.code(), r.x0, r.x1, by, fg);
-        }
-
-        // Left: Latest photo thumbnail with spring bounce on snap
-        let scale = self.thumb_spring.pos;
-        let extra_w = ((CAM_LEFT_BTN.width() as f32 * (scale - 1.0)) * 0.5) as i32;
-        let extra_h = ((CAM_LEFT_BTN.height() as f32 * (scale - 1.0)) * 0.5) as i32;
-        let thumb_box = Rect::new(
-            CAM_LEFT_BTN.x0 - extra_w,
-            CAM_LEFT_BTN.y0 - extra_h,
-            CAM_LEFT_BTN.x1 + extra_w,
-            CAM_LEFT_BTN.y1 + extra_h,
-        );
-        paper::slab(c, thumb_box, 20.0, SURFACE);
-        if let Some(last) = self.roll.first() {
-            let inner = thumb_box.inset(7);
-            c.set_clip(inner);
-            blit_thumb(&last.thumb, c, inner);
-            c.reset_clip();
-            let badge = Rect::new(thumb_box.x1 - 50, thumb_box.y1 - 34, thumb_box.x1 - 8, thumb_box.y1 - 8);
-            c.round_rect_alpha(badge, 8.0, BG_DEEP, 0.82);
-            let f_sm = fonts.bold(19.0);
-            let by = badge.y0 + (badge.height() + f_sm.ascent() - f_sm.descent()) / 2;
-            f_sm.centered(c, &format!("{}", self.roll.len()), badge.x0, badge.x1, by, INK);
-        } else {
-            draw_grid_icon(c, thumb_box, 2, MUTED);
-        }
-
-        // Center: Machined Leica-style shutter button (physically depresses on press!)
-        let press = self.shutter_spring.pos;
-        c.circle(SHUTTER_CX as f32, SHUTTER_CY as f32, SHUTTER_R as f32, INK);
-        c.circle(SHUTTER_CX as f32, SHUTTER_CY as f32, (SHUTTER_R - 6) as f32, BG_DEEP);
-        let inner_r = (SHUTTER_R as f32 - 12.0) * (1.0 - press * 0.14);
-        let inner_col = if self.latest.is_some() {
-            mix(self.style.accent(), INK, press * 0.35)
-        } else {
-            SURFACE_HI
-        };
-        c.circle(SHUTTER_CX as f32, SHUTTER_CY as f32, inner_r, inner_col);
-        // Subtle brass center dimple
-        c.circle(SHUTTER_CX as f32, SHUTTER_CY as f32, 6.0, BG_DEEP);
-
-        // Right: Front / Rear Camera Flip button
-        let is_selfie = self.latest.as_ref().map_or(false, |f| f.info.sensor == 0x0846);
-        if is_selfie {
-            c.round_rect(CAM_RIGHT_BTN, 20.0, BRASS);
-        } else {
-            paper::slab(c, CAM_RIGHT_BTN, 20.0, SURFACE);
-        }
-        let f_wb = fonts.bold(22.0);
-        let f_sub = fonts.regular(18.0);
-        let fg = if is_selfie { BG_DEEP } else { INK };
-        let fg_sub = if is_selfie { BG_DEEP } else { MUTED };
-        f_wb.centered(c, "FLIP", CAM_RIGHT_BTN.x0, CAM_RIGHT_BTN.x1, CAM_RIGHT_BTN.y0 + 54, fg);
-        f_sub.centered(c, if is_selfie { "SELFIE" } else { "REAR" }, CAM_RIGHT_BTN.x0, CAM_RIGHT_BTN.x1, CAM_RIGHT_BTN.y0 + 84, fg_sub);
-    }
-
     fn draw_camera_viewfinder(&self, c: &mut Canvas, fonts: &Fonts) {
         c.set_clip(VIEW);
 
         match self.mode {
             Mode::ConsentPending => {
-                c.fill(VIEW, BG_PAPER);
-                fonts.bold(40.0).centered(c, "Obskura", 40, W as i32 - 40, 620, INK);
-                fonts.regular(26.0).centered(c, "Allow camera access when prompted", 40, W as i32 - 40, 680, MUTED);
+                c.fill(VIEW, BG_DEEP);
+                fonts.bold(40.0).centered(c, "Obskura", 40, W as i32 - 40, 740, INK);
+                fonts.regular(26.0).centered(c, "Allow camera access when prompted", 40, W as i32 - 40, 800, MUTED);
             }
             Mode::ConsentDenied => {
-                c.fill(VIEW, BG_PAPER);
-                fonts.bold(40.0).centered(c, "Camera Blocked", 40, W as i32 - 40, 620, CRIMSON);
-                fonts.regular(26.0).centered(c, "Tap shutter to retry permission", 40, W as i32 - 40, 680, MUTED);
+                c.fill(VIEW, BG_DEEP);
+                fonts.bold(40.0).centered(c, "Camera Blocked", 40, W as i32 - 40, 740, CRIMSON);
+                fonts.regular(26.0).centered(c, "Tap anywhere to retry permission", 40, W as i32 - 40, 800, MUTED);
             }
             Mode::Camera => {
                 if let Some(ref f) = self.latest {
                     self.pipe.render_viewfinder(f, self.style, c, VIEW);
-                    self.draw_optical_hud(c, fonts, VIEW, self.style, None);
                 } else {
                     c.fill(VIEW, rgb(12, 12, 13));
                     let msg = self.cam_error.as_deref().unwrap_or("Warming sensor...");
-                    fonts.medium(28.0).centered(c, msg, 40, W as i32 - 40, 680, MUTED);
+                    fonts.medium(28.0).centered(c, msg, 40, W as i32 - 40, 780, MUTED);
                 }
             }
             _ => {}
         }
 
-        // Mechanical two-blade shutter curtain + warm film exposure flash
+        // Crisp full-screen shutter flash on capture
         if let Some(at) = self.shutter_at {
             let ms = Instant::now().duration_since(at).as_secs_f32() * 1000.0;
-            if ms < 65.0 {
-                let p = ease_out_cubic(ms / 65.0);
-                let blade_h = ((VIEW.height() as f32 * 0.52) * p) as i32;
-                c.fill(Rect::new(VIEW.x0, VIEW.y0, VIEW.x1, VIEW.y0 + blade_h), BG_DEEP);
-                c.fill(Rect::new(VIEW.x0, VIEW.y1 - blade_h, VIEW.x1, VIEW.y1), BG_DEEP);
-            } else if ms < 210.0 {
-                let a = (1.0 - (ms - 65.0) / 145.0).clamp(0.0, 1.0);
-                c.round_rect_alpha(VIEW, 0.0, rgb(252, 246, 234), a * a * 0.78);
+            if ms < 180.0 {
+                let a = (1.0 - ms / 180.0).clamp(0.0, 1.0);
+                c.round_rect_alpha(VIEW, 0.0, rgb(255, 255, 255), a * a * 0.72);
             }
         }
 
-        // Rounded optical glass corners + crisp 1px bezel (matches simulator rounded-2xl glass)
-        mask_rounded_glass(c, VIEW, 32, BG_DEEP, HAIRLINE);
+        // Floating little gallery thumbnail in bottom-left corner (the only UI control)
+        if self.mode == Mode::Camera {
+            let scale = self.thumb_spring.pos;
+            let extra_w = ((THUMB_BTN.width() as f32 * (scale - 1.0)) * 0.5) as i32;
+            let extra_h = ((THUMB_BTN.height() as f32 * (scale - 1.0)) * 0.5) as i32;
+            let thumb_box = Rect::new(
+                THUMB_BTN.x0 - extra_w,
+                THUMB_BTN.y0 - extra_h,
+                THUMB_BTN.x1 + extra_w,
+                THUMB_BTN.y1 + extra_h,
+            );
+            c.round_rect_alpha(thumb_box.inset(-3), 22.0, rgb(255, 255, 255), 0.35);
+            c.round_rect_alpha(thumb_box, 19.0, BG_DEEP, 0.72);
+            if let Some(last) = self.roll.first() {
+                let inner = thumb_box.inset(4);
+                c.set_clip(inner);
+                blit_thumb(&last.thumb, c, inner);
+                c.set_clip(VIEW);
+                let badge = Rect::new(thumb_box.x1 - 40, thumb_box.y1 - 30, thumb_box.x1 - 6, thumb_box.y1 - 6);
+                c.round_rect_alpha(badge, 8.0, BG_DEEP, 0.80);
+                let f_sm = fonts.bold(17.0);
+                let by = badge.y0 + (badge.height() + f_sm.ascent() - f_sm.descent()) / 2;
+                f_sm.centered(c, &format!("{}", self.roll.len()), badge.x0, badge.x1, by, INK);
+            } else {
+                draw_grid_icon(c, thumb_box, 2, INK);
+            }
+        }
+
+        // Subtle bottom-edge swipe-up indicator pill for returning to Home
+        let pill = Rect::new(W as i32 / 2 - 70, H as i32 - 22, W as i32 / 2 + 70, H as i32 - 16);
+        c.round_rect_alpha(pill, 3.0, rgb(255, 255, 255), 0.48);
+
         c.reset_clip();
     }
 
@@ -1651,14 +1593,10 @@ impl App {
         if self.hero.is_some() {
             return (false, false);
         }
-        // Physical shutter press feedback
-        if self.mode == Mode::Camera {
-            let dx = x - SHUTTER_CX;
-            let dy = y - SHUTTER_CY;
-            if dx * dx + dy * dy <= (SHUTTER_R + 14) * (SHUTTER_R + 14) {
-                self.shutter_spring.target = 1.0;
-                return (true, false);
-            }
+        if matches!(self.mode, Mode::Camera | Mode::ConsentPending | Mode::ConsentDenied) {
+            self.cam_touch_start = Some((x, y));
+            self.cam_swiped_home = false;
+            return (false, false);
         }
         if self.mode == Mode::Gallery && GRID_RECT.contains(x, y) {
             self.drag_start = Some((x, y, self.scroll_y));
@@ -1672,6 +1610,16 @@ impl App {
     }
 
     fn handle_touch_move(&mut self, _x: i32, y: i32) -> bool {
+        if matches!(self.mode, Mode::Camera | Mode::ConsentPending | Mode::ConsentDenied) {
+            if let Some((_sx, sy)) = self.cam_touch_start {
+                if !self.cam_swiped_home && sy >= HOME_SWIPE_Y && sy - y >= 90 {
+                    self.cam_swiped_home = true;
+                    self.pending_tap = None;
+                    violet::home();
+                }
+            }
+            return false;
+        }
         if self.mode != Mode::Gallery {
             return false;
         }
@@ -1701,16 +1649,54 @@ impl App {
     }
 
     fn handle_touch_up(&mut self, x: i32, y: i32) -> (bool, bool) {
-        // Release physical shutter button -> snap!
-        if self.shutter_spring.target > 0.5 {
-            self.shutter_spring.target = 0.0;
-            let dx = x - SHUTTER_CX;
-            let dy = y - SHUTTER_CY;
-            if self.mode == Mode::Camera && dx * dx + dy * dy <= (SHUTTER_R + 36) * (SHUTTER_R + 36)
-            {
-                self.snap_photo();
+        if matches!(self.mode, Mode::Camera | Mode::ConsentPending | Mode::ConsentDenied) {
+            let start = self.cam_touch_start.take();
+            let swiped = self.cam_swiped_home;
+            self.cam_swiped_home = false;
+            if swiped {
+                return (false, false);
             }
-            return (true, true);
+            if let Some((sx, sy)) = start {
+                // Fast swipe-up from bottom edge -> Home
+                if sy >= HOME_SWIPE_Y && sy - y >= 80 {
+                    self.pending_tap = None;
+                    violet::home();
+                    return (false, false);
+                }
+                if self.mode == Mode::ConsentDenied {
+                    self.mode = Mode::ConsentPending;
+                    return (true, true);
+                }
+                if self.mode == Mode::Camera {
+                    // Tap on floating gallery thumbnail -> open Gallery
+                    let hit = THUMB_BTN.inset(-14);
+                    if hit.contains(sx, sy) && hit.contains(x, y) {
+                        self.pending_tap = None;
+                        self.open_gallery();
+                        return (true, true);
+                    }
+                    // Tap anywhere else on full-screen viewfinder:
+                    // double-tap = flip camera, single-tap = take photo
+                    if (x - sx).abs() < 70 && (y - sy).abs() < 70 {
+                        let now = Instant::now();
+                        if let Some((prev_t, px, py)) = self.pending_tap {
+                            if now.duration_since(prev_t).as_millis() < DOUBLE_TAP_MS
+                                && (x - px).abs() < 140
+                                && (y - py).abs() < 140
+                            {
+                                self.pending_tap = None;
+                                let _ = violet::sys("camera flip");
+                                self.pipe.gains = [1.45, 1.0, 1.45];
+                                self.pipe.rebuild_wb();
+                                self.latest = None;
+                                return (true, true);
+                            }
+                        }
+                        self.pending_tap = Some((now, x, y));
+                    }
+                }
+            }
+            return (false, false);
         }
 
         if self.mode == Mode::Gallery {
@@ -1764,47 +1750,7 @@ impl App {
 
     fn handle_tap(&mut self, x: i32, y: i32) -> (bool, bool) {
         match self.mode {
-            Mode::ConsentPending | Mode::ConsentDenied | Mode::Camera => {
-                if TOP_LEFT_BTN.contains(x, y) {
-                    violet::home();
-                    return (false, false);
-                }
-                if TOP_RIGHT_BTN.contains(x, y) && self.mode == Mode::Camera {
-                    self.open_gallery();
-                    return (true, true);
-                }
-                if DIAL_TRACK.contains(x, y) {
-                    for (idx, st) in ALL_STYLES.iter().enumerate() {
-                        if dial_slot_rect(idx, DIAL_TRACK).contains(x, y) {
-                            self.style = *st;
-                            self.dial_spring.target = idx as f32;
-                            self.toast_at = Some(Instant::now());
-                            save_state(self.style, self.total_shots, self.grid_cols);
-                            return (true, true);
-                        }
-                    }
-                }
-                let dx = x - SHUTTER_CX;
-                let dy = y - SHUTTER_CY;
-                if self.mode == Mode::ConsentDenied
-                    && dx * dx + dy * dy <= (SHUTTER_R + 14) * (SHUTTER_R + 14)
-                {
-                    self.mode = Mode::ConsentPending;
-                    return (true, true);
-                }
-                if CAM_LEFT_BTN.contains(x, y) && self.mode == Mode::Camera {
-                    self.open_gallery();
-                    return (true, true);
-                }
-                if CAM_RIGHT_BTN.contains(x, y) && self.mode == Mode::Camera {
-                    let _ = violet::sys("camera flip");
-                    self.pipe.gains = [1.45, 1.0, 1.45];
-                    self.pipe.rebuild_wb();
-                    self.latest = None;
-                    return (true, true);
-                }
-                (false, false)
-            }
+            Mode::ConsentPending | Mode::ConsentDenied | Mode::Camera => (false, false),
             Mode::Gallery => {
                 if TOP_LEFT_BTN.contains(x, y) {
                     violet::home();
